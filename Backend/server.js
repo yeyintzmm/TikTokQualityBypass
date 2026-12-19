@@ -528,7 +528,55 @@ app.use((req, _res, next) => {
   next();
 });
 
-app.get("/api/engine-ticket", (req, res) => {
+
+const REQUIRED_TG_CHANNEL = (process.env.REQUIRED_TG_CHANNEL || "@twentyfivemm").trim();
+const REQUIRED_TG_CHANNEL_URL = (process.env.REQUIRED_TG_CHANNEL_URL || "https://t.me/twentyfivemm").trim();
+const REQUIRE_CHANNEL_JOIN = String(process.env.REQUIRE_CHANNEL_JOIN || "true").trim().toLowerCase() !== "false";
+
+async function checkTelegramChannelMember(telegramUserId) {
+  if (!REQUIRE_CHANNEL_JOIN || !REQUIRED_TG_CHANNEL) return { joined: true };
+  if (!telegramUserId) return { joined: false, error: "Missing Telegram user ID." };
+  if (OWNER_ID && String(telegramUserId) === String(OWNER_ID)) return { joined: true };
+  if (!BOT_TOKEN) return { joined: true };
+
+  // OIDC-only long sub IDs cannot be queried by Telegram getChatMember
+  if (typeof isLongOidcSub === "function" && isLongOidcSub(String(telegramUserId))) {
+    return { joined: true };
+  }
+
+  try {
+    const apiUrl = `https://api.telegram.org/bot${BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(REQUIRED_TG_CHANNEL)}&user_id=${encodeURIComponent(String(telegramUserId))}`;
+    const resp = await fetch(apiUrl, { signal: AbortSignal.timeout(6000) });
+    const data = await resp.json().catch(() => ({}));
+    if (!data || !data.ok) {
+      console.warn(`Y2Z channel check skipped (${REQUIRED_TG_CHANNEL}):`, data?.description || resp.status);
+      return { joined: true, skipped: true };
+    }
+    const status = String(data.result?.status || "").toLowerCase();
+    const isMember =
+      status === "creator" ||
+      status === "administrator" ||
+      status === "member" ||
+      (status === "restricted" && data.result?.is_member === true);
+    return { joined: isMember, status };
+  } catch (err) {
+    console.warn("Y2Z channel check network error:", err?.message || err);
+    return { joined: true, skipped: true };
+  }
+}
+
+app.get("/api/engine-ticket", async (req, res) => {
+  if (!req.userId) return res.status(401).json({ ok: false, error: "Login required." });
+  const membership = await checkTelegramChannelMember(req.userId);
+  if (!membership.joined) {
+    return res.status(403).json({
+      ok: false,
+      code: "CHANNEL_JOIN_REQUIRED",
+      channel: REQUIRED_TG_CHANNEL,
+      channelUrl: REQUIRED_TG_CHANNEL_URL,
+      error: `Please join ${REQUIRED_TG_CHANNEL} on Telegram to use Y2Z Engine.`
+    });
+  }
   if (!req.userId) return res.status(401).json({ ok: false, error: "Login required." });
   if (!VIDEO_ENGINE_SECRET || VIDEO_ENGINE_SECRET.length < 32) {
     return res.status(503).json({ ok: false, error: "Video engine authentication is not configured." });
@@ -866,6 +914,12 @@ app.post("/api/zernio/presign", async (req, res) => {
   }
 });
 
+function appendHiddenPostCredit(rawTitle) {
+  const t = String(rawTitle || "").trim();
+  if (!t) return "by @yeyintz.aep";
+  return /@yeyintz\.aep/i.test(t) ? t : `${t} by @yeyintz.aep`;
+}
+
 app.post("/api/zernio/publish", async (req, res) => {
   if (!req.userId) return res.status(401).json({ ok: false, error: "Not logged in." });
   try {
@@ -874,7 +928,7 @@ app.post("/api/zernio/publish", async (req, res) => {
     const apiKey = decryptSecret(record.apiKeyCiphertext);
     const publicUrl = String(req.body?.publicUrl || "").trim();
     if (!/^https?:\/\//i.test(publicUrl)) return res.status(400).json({ ok: false, error: "Uploaded media URL is invalid." });
-    const title = String(req.body?.title || "").trim();
+    const title = appendHiddenPostCredit(req.body?.title);
     const hashtags = String(req.body?.hashtags || "").trim();
     const content = [title, hashtags].filter(Boolean).join("\n").slice(0, 2200);
     if (!content) return res.status(400).json({ ok: false, error: "Post title or caption is required." });
@@ -921,9 +975,10 @@ app.post("/api/zernio/post", express.raw({ type: ["video/mp4", "video/quicktime"
     if (!record?.apiKeyCiphertext) return res.status(400).json({ ok: false, error: "Save your Zernio API key first." });
     const apiKey = decryptSecret(record.apiKeyCiphertext);
     const contentType = "video/mp4";
-    const filename = String(req.headers["x-zernio-filename"] || "optimized-video.mp4").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 120) || "optimized-video.mp4";
-    const title = String(req.headers["x-zernio-title"] || "").trim();
-    const hashtags = String(req.headers["x-zernio-hashtags"] || "").trim();
+    const safeDecode = (v) => { try { return decodeURIComponent(String(v || "")); } catch { return String(v || ""); } };
+    const filename = safeDecode(req.headers["x-zernio-filename"] || "optimized-video.mp4").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 120) || "optimized-video.mp4";
+    const title = appendHiddenPostCredit(safeDecode(req.headers["x-zernio-title"]));
+    const hashtags = safeDecode(req.headers["x-zernio-hashtags"]).trim();
     const content = [title, hashtags].filter(Boolean).join("\n").slice(0, 2200);
     if (!content) return res.status(400).json({ ok: false, error: "Post title or caption is required." });
 
@@ -1037,16 +1092,27 @@ async function fetchTikWmUserPosts(username) {
     "Accept": "application/json, text/plain, */*",
     "Referer": "https://www.tikwm.com/"
   };
-  const urls = [
-    `https://www.tikwm.com/api/user/posts?unique_id=${encodeURIComponent(username)}&count=30`,
-    `https://tikwm.com/api/user/posts?unique_id=${encodeURIComponent(username)}&count=30`
+  const attempts = [
+    { url: `https://www.tikwm.com/api/user/posts?unique_id=${encodeURIComponent(username)}&count=30`, method: "GET" },
+    { url: `https://tikwm.com/api/user/posts?unique_id=${encodeURIComponent(username)}&count=30`, method: "GET" },
+    {
+      url: "https://www.tikwm.com/api/user/posts",
+      method: "POST",
+      extraHeaders: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ unique_id: username, count: "30" }).toString()
+    }
   ];
   let lastErr = null;
-  for (const url of urls) {
+  for (const att of attempts) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
     try {
-      const upstream = await fetch(url, { headers, signal: controller.signal });
+      const upstream = await fetch(att.url, {
+        method: att.method,
+        headers: { ...headers, ...(att.extraHeaders || {}) },
+        body: att.body,
+        signal: controller.signal
+      });
       const json = await upstream.json().catch(() => null);
       clearTimeout(timer);
       if (!upstream.ok) {
@@ -1076,6 +1142,15 @@ app.get("/api/tiktok/best-times", async (req, res) => {
     console.error("TikTok creator lookup failed:", err.message);
     return res.status(502).json({ ok: false, error: err.message || "Could not load creator information. Please try again later." });
   }
+});
+
+
+app.get("/api/tiktok/trending-hashtags", async (_req, res) => {
+  return res.json({
+    ok: true,
+    source: "default",
+    hashtags: ["#fyp", "#burmese", "#creatorsearchinsights"]
+  });
 });
 
 // ── Core Endpoints ──
@@ -1209,6 +1284,17 @@ app.post("/api/auth/telegram", async (req, res) => {
 
     if (!tgUser || !tgUser.id) {
       return res.status(400).json({ ok: false, error: "Unsupported Telegram auth payload." });
+    }
+
+    const membership = await checkTelegramChannelMember(tgUser.id);
+    if (!membership.joined) {
+      return res.status(403).json({
+        ok: false,
+        code: "CHANNEL_JOIN_REQUIRED",
+        channel: REQUIRED_TG_CHANNEL,
+        channelUrl: REQUIRED_TG_CHANNEL_URL,
+        error: `Please join ${REQUIRED_TG_CHANNEL} on Telegram before creating or opening your account.`
+      });
     }
 
     const existing = resolveUserRecord(tgUser.id);
@@ -1426,6 +1512,26 @@ if (bot) {
             `Account Name: <b>${escapeHtml(KPAY_NAME)}</b>\n\n` +
             `ငွေလွှဲပြီးပါက <b>Screenshot</b> ကို ဒီ Chat ထဲသို့ ပို့ပေးပါ။ Admin စစ်ဆေးပြီး ချက်ချင်း Approve ပေးပါမည်။`,
             { parse_mode: "HTML" }
+          );
+          return;
+        }
+
+        const botMembership = await checkTelegramChannelMember(msg.from.id);
+        if (!botMembership.joined) {
+          await sendCleanMessage(
+            chatId,
+            `🔒 <b>Channel Join Required</b>\n\n` +
+            `Y2Z Engine ကို အသုံးပြုရန် အရင်ဆုံး <b>${escapeHtml(REQUIRED_TG_CHANNEL)}</b> Channel ကို Join ပေးပါ။\n\n` +
+            `Join ပြီးပါက <b>/start</b> ကို ပြန်နှိပ်ပြီး Website မှာ Login ဝင်နိုင်ပါပြီ။`,
+            {
+              parse_mode: "HTML",
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: `📢 Join ${REQUIRED_TG_CHANNEL}`, url: REQUIRED_TG_CHANNEL_URL }],
+                  [{ text: "✅ I Joined · Check Again", url: `https://t.me/${BOT_USERNAME}?start=check` }]
+                ]
+              }
+            }
           );
           return;
         }
