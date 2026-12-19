@@ -1116,7 +1116,7 @@ async function fetchTikWmUserPosts(username) {
       const json = await upstream.json().catch(() => null);
       clearTimeout(timer);
       if (!upstream.ok) {
-        lastErr = new Error(`TikWM returned HTTP ${upstream.status}`);
+        lastErr = new Error(`Metadata service returned HTTP ${upstream.status}`);
         continue;
       }
       if (json && json.code === 0 && Array.isArray(json?.data?.videos)) {
@@ -1131,16 +1131,149 @@ async function fetchTikWmUserPosts(username) {
   throw lastErr || new Error("Could not reach TikTok metadata service.");
 }
 
+function normalizeZernioBestTimeWindows(data) {
+  const rawSlots = Array.isArray(data?.bestTimes) ? data.bestTimes
+    : Array.isArray(data?.slots) ? data.slots
+    : Array.isArray(data?.windows) ? data.windows
+    : Array.isArray(data?.data) ? data.data
+    : [];
+  if (!rawSlots.length) return [];
+  const hourLabel = (h) => { const hr = ((Number(h) % 24) + 24) % 24; return `${hr % 12 || 12}:00 ${hr >= 12 ? "PM" : "AM"}`; };
+  const mapped = rawSlots.slice(0, 6).map((slot) => {
+    const h = Number(slot.hour ?? slot.startHour ?? slot.utcHour ?? NaN);
+    const label = slot.windowLabel || slot.label || (Number.isFinite(h) ? `${hourLabel(h)} – ${hourLabel(h + 3)}` : null);
+    if (!label) return null;
+    const avgViews = Math.round(Number(slot.avgViews ?? slot.views ?? slot.averageViews ?? 0));
+    const avgEngagement = Number(Number(slot.avgEngagement ?? slot.engagementRate ?? slot.engagement ?? slot.score ?? 0).toFixed(1));
+    const posts = Math.max(1, Number(slot.posts ?? slot.postCount ?? slot.count ?? slot.sampleSize ?? 1));
+    const rawScore = Number(slot.scorePct ?? slot.score ?? avgViews ?? avgEngagement ?? 0);
+    return { windowLabel: label, avgViews, avgEngagement, posts, _rawScore: rawScore };
+  }).filter(Boolean).slice(0, 4);
+  if (!mapped.length) return [];
+  const maxScore = Math.max(...mapped.map((m) => m._rawScore), 1);
+  return mapped.map(({ _rawScore, ...rest }) => ({
+    ...rest,
+    scorePct: Math.max(35, Math.min(100, Math.round((_rawScore / maxScore) * 100) || 60))
+  }));
+}
+
+function normalizeZernioPostsForBestTimes(rawPosts) {
+  if (!Array.isArray(rawPosts)) return [];
+  return rawPosts.map((p) => {
+    const rawTs = p.publishedAt || p.createdAt || p.create_time || p.timestamp || p.postedAt;
+    let tsSec = 0;
+    if (typeof rawTs === "number") tsSec = rawTs > 1e12 ? Math.floor(rawTs / 1000) : rawTs;
+    else if (rawTs) {
+      const parsed = Date.parse(String(rawTs));
+      if (Number.isFinite(parsed)) tsSec = Math.floor(parsed / 1000);
+    }
+    const m = p.metrics || p.analytics || p.stats || {};
+    return {
+      create_time: tsSec,
+      play_count: Number(m.views ?? m.playCount ?? p.views ?? p.play_count ?? 0),
+      digg_count: Number(m.likes ?? m.likeCount ?? p.likes ?? p.digg_count ?? 0),
+      comment_count: Number(m.comments ?? m.commentCount ?? p.comments ?? p.comment_count ?? 0),
+      share_count: Number(m.shares ?? m.shareCount ?? p.shares ?? p.share_count ?? 0)
+    };
+  }).filter((v) => v.create_time > 0);
+}
+
 app.get("/api/tiktok/best-times", async (req, res) => {
   const username = String(req.query.username || "").trim().replace(/^@/, "");
-  if (!/^[A-Za-z0-9._]{2,32}$/.test(username)) return res.status(400).json({ ok: false, error: "Enter a valid TikTok username." });
+  if (!/^[A-Za-z0-9._]{2,32}$/.test(username)) {
+    return res.status(400).json({ ok: false, error: "Enter a valid TikTok username." });
+  }
+
+  // 1) Primary: Zernio API (connected TikTok account — reliable, no 403)
+  if (req.userId) {
+    try {
+      const record = await getZernioCredential(req.userId);
+      if (record?.apiKeyCiphertext) {
+        const apiKey = decryptSecret(record.apiKeyCiphertext);
+        let accountId = String(record.accountId || "").trim();
+        let matchedHandle = username;
+        try {
+          const accRes = await zernioRequest(apiKey, "/v1/accounts", { method: "GET" });
+          const accList = Array.isArray(accRes) ? accRes : (accRes?.accounts || accRes?.data || []);
+          const ttAccounts = accList.filter((a) => String(a.platform || a.provider || "").toLowerCase().includes("tiktok"));
+          const exact = ttAccounts.find((a) => {
+            const h = String(a.username || a.handle || a.displayName || "").replace(/^@/, "").toLowerCase();
+            return h === username.toLowerCase();
+          });
+          if (exact) {
+            accountId = String(exact.id || exact._id || exact.accountId || accountId);
+            matchedHandle = String(exact.username || exact.handle || username).replace(/^@/, "");
+          } else if (!accountId && ttAccounts.length) {
+            accountId = String(ttAccounts[0].id || ttAccounts[0]._id || ttAccounts[0].accountId || "");
+            matchedHandle = String(ttAccounts[0].username || ttAccounts[0].handle || username).replace(/^@/, "");
+          }
+        } catch (accErr) {
+          console.warn("Zernio accounts lookup skipped:", accErr.message);
+        }
+
+        if (accountId) {
+          // 1a) Try Zernio native best-time analytics endpoint
+          try {
+            const btData = await zernioRequest(
+              apiKey,
+              `/v1/analytics/best-time?platform=tiktok&accountId=${encodeURIComponent(accountId)}`,
+              { method: "GET" }
+            );
+            const windows = normalizeZernioBestTimeWindows(btData);
+            if (windows.length) {
+              return res.json({
+                ok: true,
+                source: "zernio",
+                handle: `@${matchedHandle}`,
+                sampleSize: Number(btData?.sampleSize || btData?.totalPosts || windows.reduce((a, b) => a + b.posts, 0)),
+                windows
+              });
+            }
+          } catch (btErr) {
+            console.warn("Zernio best-time endpoint unavailable, trying account posts:", btErr.message);
+          }
+
+          // 1b) Try Zernio account posts list
+          try {
+            const pData = await zernioRequest(
+              apiKey,
+              `/v1/accounts/${encodeURIComponent(accountId)}/posts`,
+              { method: "GET" }
+            );
+            const rawPosts = Array.isArray(pData) ? pData : (pData?.posts || pData?.data || []);
+            const normalized = normalizeZernioPostsForBestTimes(rawPosts);
+            if (normalized.length) {
+              return res.json({
+                ok: true,
+                source: "zernio",
+                handle: `@${matchedHandle}`,
+                sampleSize: normalized.length,
+                windows: computeBestUploadWindows(normalized)
+              });
+            }
+          } catch (pErr) {
+            console.warn("Zernio account posts lookup skipped:", pErr.message);
+          }
+        }
+      }
+    } catch (zErr) {
+      console.warn("Zernio best-times check skipped:", zErr.message);
+    }
+  }
+
+  // 2) Silent fallback to public metadata feed (never expose internal vendor name)
   try {
     const videos = await fetchTikWmUserPosts(username);
-    if (!videos.length) return res.status(404).json({ ok: false, error: `No public videos found for @${username}.` });
-    return res.json({ ok: true, handle: `@${username}`, sampleSize: videos.length, windows: computeBestUploadWindows(videos) });
+    if (!videos.length) {
+      return res.status(404).json({ ok: false, error: `No public videos found for @${username}.` });
+    }
+    return res.json({ ok: true, source: "public", handle: `@${username}`, sampleSize: videos.length, windows: computeBestUploadWindows(videos) });
   } catch (err) {
     console.error("TikTok creator lookup failed:", err.message);
-    return res.status(502).json({ ok: false, error: err.message || "Could not load creator information. Please try again later." });
+    return res.status(502).json({
+      ok: false,
+      error: "Could not load upload analytics right now. Connect your TikTok account in Zernio (TT Auto Post) or try again later."
+    });
   }
 });
 
