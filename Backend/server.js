@@ -587,7 +587,15 @@ app.get("/api/engine-ticket", async (req, res) => {
     return res.status(429).json({ ok: false, error: `Daily limit reached (${usage.limit}/day). Resets at midnight UTC.` });
   }
   const exp = Math.floor(Date.now() / 1000) + 60 * 60;
-  res.json({ ok: true, ticket: signEngineTicket({ sub: String(req.userId), exp }), expiresAt: exp, engineUrl: VIDEO_ENGINE_URL });
+  const userRecord = resolveUserRecord(req.userId);
+  const tierConfig = TIER_CONFIG[userRecord.tier] || TIER_CONFIG.free;
+  const maxUploadBytes = Number(tierConfig.tierMB) * 1024 * 1024;
+  const ticket = signEngineTicket({
+    sub: String(req.userId),
+    exp,
+    max_upload_bytes: maxUploadBytes
+  });
+  res.json({ ok: true, ticket, expiresAt: exp, engineUrl: VIDEO_ENGINE_URL });
 });
 
 let bot = null;
