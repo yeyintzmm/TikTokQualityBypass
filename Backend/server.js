@@ -1138,20 +1138,39 @@ function normalizeZernioBestTimeWindows(data) {
     : Array.isArray(data?.data) ? data.data
     : [];
   if (!rawSlots.length) return [];
+  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const formatDay = (raw) => {
+    if (raw === undefined || raw === null || raw === "") return "";
+    if (typeof raw === "number" && raw >= 0 && raw <= 6) return dayNames[raw];
+    const str = String(raw).trim();
+    if (/^[0-6]$/.test(str)) return dayNames[Number(str)];
+    return str.slice(0, 3);
+  };
   const hourLabel = (h) => { const hr = ((Number(h) % 24) + 24) % 24; return `${hr % 12 || 12}:00 ${hr >= 12 ? "PM" : "AM"}`; };
-  const mapped = rawSlots.slice(0, 6).map((slot) => {
-    const h = Number(slot.hour ?? slot.startHour ?? slot.utcHour ?? NaN);
-    const label = slot.windowLabel || slot.label || (Number.isFinite(h) ? `${hourLabel(h)} – ${hourLabel(h + 3)}` : null);
-    if (!label) return null;
-    const avgViews = Math.round(Number(slot.avgViews ?? slot.views ?? slot.averageViews ?? 0));
-    const avgEngagement = Number(Number(slot.avgEngagement ?? slot.engagementRate ?? slot.engagement ?? slot.score ?? 0).toFixed(1));
-    const posts = Math.max(1, Number(slot.posts ?? slot.postCount ?? slot.count ?? slot.sampleSize ?? 1));
-    const rawScore = Number(slot.scorePct ?? slot.score ?? avgViews ?? avgEngagement ?? 0);
+  const mapped = rawSlots.map((slot) => {
+    const h = Number(slot.hour ?? slot.hour_utc ?? slot.startHour ?? slot.utcHour ?? NaN);
+    const dayStr = formatDay(slot.day_of_week ?? slot.dayOfWeek ?? slot.day);
+    const timePart = slot.windowLabel || slot.label || (Number.isFinite(h) ? `${hourLabel(h)} – ${hourLabel(h + 3)}` : null);
+    if (!timePart) return null;
+    const label = dayStr ? `${dayStr} · ${timePart}` : timePart;
+    const avgViews = Math.round(Number(slot.avgViews ?? slot.avg_views ?? slot.views ?? slot.averageViews ?? slot.average_views ?? 0));
+    const avgEngRaw = slot.avgEngagement ?? slot.avg_engagement ?? slot.engagementRate ?? slot.engagement_rate ?? slot.engagement ?? slot.score ?? 0;
+    const avgEngagement = Number(Number(avgEngRaw || 0).toFixed(1));
+    const posts = Math.max(1, Number(slot.posts ?? slot.postCount ?? slot.post_count ?? slot.count ?? slot.sampleSize ?? slot.sample_size ?? 1));
+    const rawScore = Number(slot.scorePct ?? slot.score ?? avgViews ?? avgEngagement ?? posts ?? 0);
     return { windowLabel: label, avgViews, avgEngagement, posts, _rawScore: rawScore };
-  }).filter(Boolean).slice(0, 4);
-  if (!mapped.length) return [];
-  const maxScore = Math.max(...mapped.map((m) => m._rawScore), 1);
-  return mapped.map(({ _rawScore, ...rest }) => ({
+  }).filter(Boolean);
+
+  // Deduplicate identical labels keeping the highest-scoring entry
+  const dedup = new Map();
+  for (const item of mapped) {
+    const prev = dedup.get(item.windowLabel);
+    if (!prev || item._rawScore > prev._rawScore) dedup.set(item.windowLabel, item);
+  }
+  const ranked = Array.from(dedup.values()).sort((a, b) => b._rawScore - a._rawScore).slice(0, 4);
+  if (!ranked.length) return [];
+  const maxScore = Math.max(...ranked.map((m) => m._rawScore), 1);
+  return ranked.map(({ _rawScore, ...rest }) => ({
     ...rest,
     scorePct: Math.max(35, Math.min(100, Math.round((_rawScore / maxScore) * 100) || 60))
   }));
