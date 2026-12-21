@@ -74,6 +74,47 @@ function registerShopRoutes(app, deps) {
     return { ...rest, id: String(rest.id || _id) };
   }
 
+  // ── PUBLIC: Resolve short TikTok links (vt.tiktok.com / vm.tiktok.com) to numeric videoId ──
+  app.get("/api/shop/resolve-video", async (req, res) => {
+    const raw = safeStr(req.query.url, 500);
+    if (!raw || !/^https?:\/\//i.test(raw)) {
+      return res.status(400).json({ ok: false, error: "Invalid video URL." });
+    }
+    try {
+      const parsed = new URL(raw);
+      const allowedHosts = new Set(["vt.tiktok.com", "vm.tiktok.com", "www.tiktok.com", "tiktok.com", "m.tiktok.com"]);
+      if (!allowedHosts.has(parsed.hostname.toLowerCase())) {
+        return res.status(400).json({ ok: false, error: "Only TikTok URLs can be resolved here." });
+      }
+      // Fast path: already contains ID
+      const direct = raw.match(/\/(?:video|player\/v1)\/(\d{10,25})/);
+      if (direct) {
+        return res.json({ ok: true, platform: "tiktok", videoId: direct[1], finalUrl: raw });
+      }
+      const upstream = await fetch(raw, {
+        method: "GET",
+        redirect: "follow",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        },
+        signal: AbortSignal.timeout(7000)
+      });
+      const finalUrl = String(upstream.url || raw);
+      let m = finalUrl.match(/\/(?:video|player\/v1)\/(\d{10,25})/);
+      if (!m) {
+        const html = await upstream.text().catch(() => "");
+        m = html.match(/\/(?:video|player\/v1)\/(\d{10,25})/) || html.match(/"itemId"\s*:\s*"(\d{10,25})"/);
+      }
+      if (!m) {
+        return res.status(404).json({ ok: false, error: "Could not extract TikTok video ID from this link." });
+      }
+      return res.json({ ok: true, platform: "tiktok", videoId: m[1], finalUrl });
+    } catch (err) {
+      console.warn("Resolve video error:", err.message);
+      return res.status(502).json({ ok: false, error: "Could not resolve short TikTok link." });
+    }
+  });
+
   // ── PUBLIC: Catalog + Leaderboard ──
   app.get("/api/shop/catalog", async (_req, res) => {
     try {
