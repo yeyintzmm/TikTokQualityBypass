@@ -1825,6 +1825,9 @@ if (bot) {
   });
 }
 
+const { registerShopRoutes } = require("./shop-routes");
+registerShopRoutes(app, { getMongoDatabase, OWNER_ID, resolveUserRecord });
+
 async function startServer() {
   try {
     await initMongoPersistence();
